@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Race Krono: teste de GPS</title>
+<style>
+body{margin:0;padding:16px;font-family:system-ui,sans-serif;background:#fff;color:#111;max-width:480px;margin-inline:auto}
+h1{font-size:20px;margin:0 0 12px}
+#sinal{padding:20px;border-radius:8px;background:#ddd;font-size:26px;font-weight:800;text-align:center}
+#sinal.ok{background:#0a7d32;color:#fff}#sinal.ruim{background:#ffc400}#sinal.erro{background:#c40000;color:#fff}
+dl{display:grid;grid-template-columns:1fr auto;gap:8px;font-size:18px}dd{margin:0;font-weight:700;text-align:right}
+button{width:100%;padding:16px;margin-top:8px;font-size:18px;font-weight:700;border:2px solid #111;border-radius:8px;background:#fff;color:#111}
+#iniciar{background:#111;color:#fff}
+p{font-size:14px}
+</style>
+</head>
+<body>
+<h1>Race Krono: teste de GPS</h1>
+<div id="sinal" role="status">Parado</div>
+<dl>
+<dt>Pontos gravados</dt><dd id="n">0</dd>
+<dt>Duração</dt><dd id="dur">0:00</dd>
+<dt>Distância</dt><dd id="dist">0,00 km</dd>
+<dt>Precisão atual</dt><dd id="acc">-</dd>
+<dt>Falhas acima de 5 s</dt><dd id="falhas">0</dd>
+<dt>Maior falha</dt><dd id="maior">0 s</dd>
+<dt>Saídas do app</dt><dd id="saidas">0</dd>
+<dt>Tela sempre ligada</dt><dd id="tela">-</dd>
+</dl>
+<button id="iniciar">Iniciar gravação</button>
+<button id="json">Exportar relatório (JSON)</button>
+<button id="gpx">Exportar trajeto (GPX)</button>
+<button id="apagar">Apagar teste</button>
+<p>Abra uma vez com internet antes de testar. Deixe o app aberto. Os pontos ficam salvos neste celular.</p>
+<script>
+const $=id=>document.getElementById(id);
+let banco,pontos=[],eventos=[],watch=null,trava=null,ultimo=0;
+
+function abrir(){return new Promise((ok,erro)=>{
+  const r=indexedDB.open('rk-teste',1);
+  r.onupgradeneeded=()=>{r.result.createObjectStore('pontos',{keyPath:'ts'});r.result.createObjectStore('eventos',{autoIncrement:true})};
+  r.onsuccess=()=>ok(r.result);r.onerror=()=>erro(r.error);
+})}
+const loja=(nome,modo)=>banco.transaction(nome,modo).objectStore(nome);
+const ler=nome=>new Promise(ok=>{const r=loja(nome,'readonly').getAll();r.onsuccess=()=>ok(r.result)});
+function gravar(nome,v){
+  const r=loja(nome,'readwrite').put(v);
+  r.onerror=()=>sinal('Erro ao salvar','erro');
+}
+function evento(tipo){const e={tipo,ts:Date.now()};eventos.push(e);gravar('eventos',e);tudo()}
+function sinal(txt,classe){$('sinal').textContent=txt;$('sinal').className=classe||''}
+
+function km(a,b){
+  const r=Math.PI/180,x=Math.sin((b.lat-a.lat)*r/2)**2+Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin((b.lng-a.lng)*r/2)**2;
+  return 12742*Math.asin(Math.sqrt(x));
+}
+function resumo(){
+  let dist=0,falhas=0,maior=0,ant=null;
+  pontos.forEach((p,i)=>{
+    if(i){const s=(p.ts-pontos[i-1].ts)/1000;if(s>5)falhas++;maior=Math.max(maior,s)}
+    if(p.acc<=25){if(!ant)ant=p;else if(km(ant,p)>0.004){dist+=km(ant,p);ant=p}}
+  });
+  return{pontos:pontos.length,distanciaKm:+dist.toFixed(3),falhas,maiorFalhaS:Math.round(maior),
+    saidas:eventos.filter(e=>e.tipo==='saiu').length,
+    duracaoS:pontos.length?Math.round((pontos.at(-1).ts-pontos[0].ts)/1000):0};
+}
+function tudo(){
+  const r=resumo();
+  $('n').textContent=r.pontos;
+  $('dur').textContent=Math.floor(r.duracaoS/60)+':'+String(r.duracaoS%60).padStart(2,'0');
+  $('dist').textContent=r.distanciaKm.toFixed(2).replace('.',',')+' km';
+  $('falhas').textContent=r.falhas;$('maior').textContent=r.maiorFalhaS+' s';$('saidas').textContent=r.saidas;
+}
+
+async function manterTela(){
+  try{trava=await navigator.wakeLock.request('screen');$('tela').textContent='Sim';
+    trava.onrelease=()=>$('tela').textContent='Não';
+  }catch(e){$('tela').textContent='Não (desative o bloqueio)'}
+}
+function iniciar(){
+  if(!navigator.geolocation)return sinal('Sem GPS neste navegador','erro');
+  localStorage.setItem('rk-gravando','1');
+  $('iniciar').textContent='Parar gravação';sinal('Buscando satélites','ruim');
+  manterTela();ultimo=Date.now();
+  watch=navigator.geolocation.watchPosition(pos=>{
+    const c=pos.coords,p={ts:pos.timestamp,lat:c.latitude,lng:c.longitude,acc:c.accuracy,vel:c.speed==null?null:c.speed*3.6};
+    if(pontos.length&&p.ts<=pontos.at(-1).ts)return;
+    pontos.push(p);gravar('pontos',p);ultimo=Date.now();
+    $('acc').textContent=Math.round(p.acc)+' m';
+    p.acc<=25?sinal('GPS gravando','ok'):sinal('Sinal fraco','ruim');
+    tudo();
+  },e=>sinal(e.code===1?'Permita a localização':'Sem sinal de GPS','erro'),{enableHighAccuracy:true,maximumAge:0,timeout:10000});
+}
+function parar(){
+  navigator.geolocation.clearWatch(watch);watch=null;
+  localStorage.removeItem('rk-gravando');trava?.release();
+  $('iniciar').textContent='Iniciar gravação';sinal('Parado');
+}
+function baixar(nome,texto,tipo){
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([texto],{type:tipo}));a.download=nome;a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),10000);
+}
+$('iniciar').onclick=()=>{if(watch===null){evento('iniciou');iniciar()}else{parar();evento('parou')}};
+$('json').onclick=()=>baixar('teste-gps.json',JSON.stringify({aparelho:navigator.userAgent,resumo:resumo(),eventos,pontos}),'application/json');
+$('gpx').onclick=()=>baixar('teste-gps.gpx','<?xml version="1.0"?><gpx version="1.1" creator="RaceKrono" xmlns="http://www.topografix.com/GPX/1/1"><trk><trkseg>'+
+  pontos.map(p=>`<trkpt lat="${p.lat}" lon="${p.lng}"><time>${new Date(p.ts).toISOString()}</time></trkpt>`).join('')+'</trkseg></trk></gpx>','application/gpx+xml');
+$('apagar').onclick=()=>{
+  if(watch!==null)return alert('Pare a gravação antes de apagar.');
+  if(!confirm('Apagar todos os pontos deste teste?'))return;
+  loja('pontos','readwrite').clear();loja('eventos','readwrite').clear();pontos=[];eventos=[];tudo();
+};
+document.addEventListener('visibilitychange',()=>{
+  if(watch===null)return;
+  if(document.hidden)evento('saiu');else{evento('voltou');manterTela()}
+});
+setInterval(()=>{if(watch!==null&&Date.now()-ultimo>5000)sinal('Sem ponto há '+Math.round((Date.now()-ultimo)/1000)+' s','erro')},1000);
+
+abrir().then(async b=>{
+  banco=b;pontos=await ler('pontos');eventos=await ler('eventos');tudo();
+  if(localStorage.getItem('rk-gravando')){evento('retomou');iniciar()}
+}).catch(()=>{sinal('Não foi possível salvar neste navegador','erro');$('iniciar').disabled=true});
+navigator.storage?.persist?.();
+navigator.serviceWorker?.register('sw-gps.js');
+</script>
+</body>
+</html>
