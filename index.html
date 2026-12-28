@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Race Krono</title>
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="theme-color" content="#111111">
+<script src="https://www.gstatic.com/firebasejs/9.17.1/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/9.17.1/firebase-database-compat.js"></script>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;font-family:system-ui,sans-serif;background:#fff;color:#111}
+body{padding:env(safe-area-inset-top) 8px env(safe-area-inset-bottom)}
+button,input,select{font:inherit;width:100%;padding:14px;border:2px solid #111;border-radius:8px;background:#fff;color:#111;font-weight:700}
+button:disabled{opacity:.4}
+#setup{max-width:440px;margin:auto}#setup>*{margin-bottom:10px}
+#btnIniciar{background:#111;color:#fff;font-size:20px}
+#ativo{display:none;flex-direction:column;height:100%;gap:6px;max-width:600px;margin:auto}
+.gps{padding:8px;border-radius:6px;text-align:center;font-weight:800;background:#ffc400}
+.gps.ok{background:#0a7d32;color:#fff}.gps.erro{background:#c40000;color:#fff}
+.topo{display:flex;justify-content:space-between;align-items:center;font-weight:800;font-size:20px}
+.topo b{font-size:40px}.topo button{width:auto;padding:8px 14px}
+#odo{font-size:min(24vw,130px);font-weight:900;text-align:center;line-height:1;font-variant-numeric:tabular-nums}
+.ajustes{display:grid;grid-template-columns:repeat(5,1fr);gap:4px}.ajustes button{padding:14px 0}
+#lista{flex:1;overflow-y:auto;border-top:3px solid #111}
+.item{display:grid;grid-template-columns:90px 110px 1fr;gap:8px;align-items:center;min-height:90px;border-bottom:2px solid #bbb;font-weight:700}
+.item b{font-size:24px}.item img{max-width:100%;max-height:100px}
+.item.ativo{background:#ffe600}
+#rede{font-size:13px;text-align:center;font-weight:700;padding-bottom:4px}
+</style>
+</head>
+<body>
+<div id="setup">
+  <h1>Race Krono</h1>
+  <input id="nome" placeholder="Piloto / navegador">
+  <input id="carro" type="number" min="1" placeholder="Nº do carro">
+  <select id="categoria"><option>UTV</option><option>BAIANO 4x2</option><option>BAIANO 4x4</option><option>INICIANTE 4x2</option><option>INICIANTE 4x4</option><option>ANTIGOS</option></select>
+  <div id="sinal" class="gps">Aguardando GPS</div>
+  <button id="btnIniciar" disabled>Iniciar prova</button>
+</div>
+<div id="ativo">
+  <div id="msgGps" class="gps">Aguardando GPS</div>
+  <div class="topo"><span id="viewCarro"></span><span><b id="vel">0</b> km/h</span><button id="btnSair">Sair</button></div>
+  <div id="odo">0.000</div>
+  <div class="ajustes"><button data-v="-0.01">-10m</button><button data-v="-0.001">-1m</button><button id="btnZerar">Zerar</button><button data-v="0.001">+1m</button><button data-v="0.01">+10m</button></div>
+  <div id="lista">Carregando planilha...</div>
+  <div id="rede"></div>
+</div>
+<script>
+firebase.initializeApp({apiKey:"AIzaSyBPJkehV9C1x0hiY5dQSwSRtVf5c4P2JGE",databaseURL:"https://cronometro-rally-default-rtdb.firebaseio.com",projectId:"cronometro-rally"});
+const db=firebase.database(),$=id=>document.getElementById(id),ls=localStorage;
+let num=null,watch=null,banco=null,online=false,road=[],ultimaPos=null,ultimoGps=0,audio;
+let odo=JSON.parse(ls.getItem('rk_odo')||'{"total":0,"offset":0,"idx":0}');
+const enviando=new Set();
+
+function bip(f=2000,d=.1){try{audio=audio||new (window.AudioContext||window.webkitAudioContext)();audio.resume();
+  const o=audio.createOscillator(),g=audio.createGain();o.frequency.value=f;g.gain.value=.15;o.connect(g);g.connect(audio.destination);o.start();o.stop(audio.currentTime+d)}catch(e){}}
+function aviso(txt,c){for(const id of['msgGps','sinal']){$(id).textContent=txt;$(id).className='gps '+(c||'')}}
+
+/* fila no aparelho: o ponto só sai daqui quando o servidor confirma */
+const abrir=new Promise(ok=>{const r=indexedDB.open('rk-piloto',1);
+  r.onupgradeneeded=()=>r.result.createObjectStore('fila',{keyPath:'id'});
+  r.onsuccess=()=>{banco=r.result;ok()};r.onerror=()=>ok()});
+const loja=m=>banco.transaction('fila',m).objectStore('fila');
+function enviar(item){
+  if(enviando.has(item.id))return;enviando.add(item.id);
+  db.ref(item.caminho+'/'+item.id).set(item.dados).then(()=>{if(banco)loja('readwrite').delete(item.id).onsuccess=pendentes})
+    .catch(()=>enviando.delete(item.id));
+}
+function guardar(caminho,dados){
+  const item={id:db.ref(caminho).push().key,caminho,dados};
+  if(banco)loja('readwrite').put(item).onsuccess=pendentes;
+  enviar(item);
+}
+function pendentes(){if(!banco)return $('rede').textContent='Atenção: este navegador não está salvando os pontos';
+  loja('readonly').count().onsuccess=e=>$('rede').textContent=(online?'Com internet':'Sem internet')+' · '+e.target.result+' registros a enviar';}
+
+function km(a,b){const r=Math.PI/180,x=Math.sin((b.lat-a.lat)*r/2)**2+Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin((b.lng-a.lng)*r/2)**2;return 12742*Math.asin(Math.sqrt(x))}
+function gps(p){
+  const c=p.coords;ultimoGps=Date.now();
+  if(!num){const bom=c.accuracy<=15;$('btnIniciar').disabled=!bom;
+    return aviso((bom?'GPS pronto':'Estabilizando GPS')+' ('+Math.round(c.accuracy)+' m)',bom?'ok':'')}
+  if(c.accuracy>25)return aviso('Sinal fraco ('+Math.round(c.accuracy)+' m)');
+  aviso('GPS gravando','ok');
+  const d={lat:c.latitude,lng:c.longitude,vel:Math.round((c.speed||0)*3.6),acc:c.accuracy,ts:p.timestamp};
+  if(!ultimaPos)ultimaPos=d;else{const dist=km(ultimaPos,d);if(dist>.004){odo.total+=dist;ultimaPos=d;tela()}}
+  $('vel').textContent=d.vel;
+  guardar('rastros/'+num,d);
+  if(online)db.ref('posicoes/'+num).set(d);
+}
+function ligarGps(){
+  if(watch!==null)navigator.geolocation.clearWatch(watch);
+  watch=navigator.geolocation.watchPosition(gps,e=>aviso(e.code===1?'Permita a localização':'Sem sinal de GPS','erro'),{enableHighAccuracy:true,maximumAge:0,timeout:10000});
+}
+
+/* roadbook e odômetro */
+const exibido=()=>Math.max(0,odo.total-odo.offset);
+const inicio=i=>+road[i].km===0||road[i].zerar===true;
+function destacar(som){
+  [...$('lista').children].forEach((el,i)=>el.classList.toggle('ativo',i===odo.idx));
+  $('lista').children[odo.idx]?.scrollIntoView({block:'center',behavior:'smooth'});
+  if(som)bip(1200,.25);
+}
+function tela(){
+  if(road[odo.idx+1]&&exibido()>=+road[odo.idx+1].km-.0005){odo.idx++;destacar(true)}
+  $('odo').textContent=exibido().toFixed(3);
+  ls.setItem('rk_odo',JSON.stringify(odo));
+}
+function desenhar(dados){
+  road=Object.values(dados);
+  $('lista').replaceChildren(...road.map((t,i)=>{
+    const el=document.createElement('div');el.className='item';
+    const k=document.createElement('b');k.textContent=(+t.km).toFixed(3);
+    const c=document.createElement('div');if(t.tulipa){const img=new Image();img.src=t.tulipa;c.append(img)}
+    const o=document.createElement('span');o.textContent=t.obs||'--';
+    el.append(k,c,o);
+    el.onclick=()=>{odo.idx=i;odo.offset=odo.total-(+t.km||0);destacar(true);tela()};
+    return el;
+  }));
+  destacar();
+}
+function ajustar(valor){odo.offset=odo.total-Math.max(0,valor);bip();tela()}
+document.querySelectorAll('[data-v]').forEach(b=>b.onclick=()=>ajustar(exibido()+ +b.dataset.v));
+$('odo').onclick=()=>{const n=parseFloat((prompt('Ajustar odômetro (km):',exibido().toFixed(3))||'').replace(',','.'));
+  if(isNaN(n))return;
+  if(road.length){let i=odo.idx;while(i>0&&!inicio(i))i--;
+    while(road[i+1]&&!inicio(i+1)&&n>=+road[i+1].km)i++;odo.idx=i;destacar(true)}
+  ajustar(n)};
+$('btnZerar').onclick=()=>{
+  if(!confirm('Zerar odômetro?'))return;
+  if(road.length){const frente=exibido()>=5;let i=frente?odo.idx+1:odo.idx;
+    while(road[i]&&!inicio(i))i+=frente?1:-1;
+    if(road[i]){odo.idx=i;destacar(true)}}
+  ajustar(0);
+};
+
+/* sessão */
+function rastrear(n){
+  num=n;$('setup').style.display='none';$('ativo').style.display='flex';$('viewCarro').textContent='Carro '+n;
+  const cache=ls.getItem('rally_planilha_cache');if(cache)desenhar(JSON.parse(cache));
+  db.ref('prova_atual').on('value',s=>{if(!s.val())return;ls.setItem('rally_planilha_cache',JSON.stringify(s.val()));desenhar(s.val())});
+  tela();ligarGps();manterTela();
+}
+$('btnIniciar').onclick=async()=>{
+  const n=parseInt($('carro').value),nome=$('nome').value.trim(),categoria=$('categoria').value;
+  if(!nome||!n)return alert('Preencha nome e número.');
+  if(!online)return alert('É preciso internet para iniciar.');
+  bip();
+  try{
+    if((await db.ref('configuracoes/provaAberta').once('value')).val()!==true)return alert('A prova está fechada.');
+    const atual=(await db.ref('competidores/'+n).once('value')).val();
+    if(atual?.nome&&atual.nome!==nome&&!confirm('O carro '+n+' já está com '+atual.nome+'. É o seu carro?'))return;
+    await db.ref('competidores/'+n).update({nome,categoria});
+  }catch(e){return alert('Erro de conexão.')}
+  ls.setItem('rally_carro_ativo',n);ls.setItem('rally_timestamp_login',Date.now());
+  odo={total:0,offset:0,idx:0};rastrear(n);
+};
+function encerrar(msg){
+  ['rally_carro_ativo','rally_timestamp_login','rk_odo','rk_saiu'].forEach(k=>ls.removeItem(k));
+  if(msg)alert(msg);location.reload();
+}
+$('btnSair').onclick=()=>{const s=prompt('Senha para sair da prova:');
+  if(s==='123456')encerrar();else if(s!==null)alert('Senha incorreta.')};
+db.ref('configuracoes/comandoLogoff').on('value',s=>{
+  if(num&&s.val()>+ls.getItem('rally_timestamp_login'))encerrar('A organização encerrou a sessão.')});
+
+/* tela ligada e registro das saídas do app (só anota, não penaliza) */
+async function manterTela(){try{await navigator.wakeLock.request('screen')}catch(e){}}
+function marcarSaida(){if(num)ls.setItem('rk_saiu',JSON.stringify({saiu:Date.now(),lat:ultimaPos?.lat??null,lng:ultimaPos?.lng??null}))}
+function marcarVolta(){const s=ls.getItem('rk_saiu');if(!s||!num)return;ls.removeItem('rk_saiu');
+  guardar('saidas/'+num,{...JSON.parse(s),voltou:Date.now()})}
+document.addEventListener('visibilitychange',()=>{
+  if(document.hidden)return marcarSaida();
+  marcarVolta();ligarGps();if(num)manterTela();
+});
+setInterval(()=>{if(ultimoGps&&Date.now()-ultimoGps>8000)aviso('Sem ponto há '+Math.round((Date.now()-ultimoGps)/1000)+' s','erro')},1000);
+
+abrir.then(()=>{
+  db.ref('.info/connected').on('value',s=>{online=s.val()===true;pendentes()});
+  if(banco)loja('readonly').getAll().onsuccess=e=>e.target.result.forEach(enviar);
+  const n=parseInt(ls.getItem('rally_carro_ativo'));
+  if(n){rastrear(n);marcarVolta()}else ligarGps();
+});
+navigator.storage?.persist?.();
+navigator.serviceWorker?.register('sw-piloto.js');
+</script>
+</body>
+</html>
